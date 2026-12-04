@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import { pool } from '../db/pool.js';
+import { cacheGet, cacheSet } from '../cache.js';
 import validateEvent from '../middleware/validateEvent.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
-import { cacheGet, cacheSet, cacheClear } from '../cache.js';
 
 const router = Router();
+const DEFAULT_LIMIT = 10;
 
 // One query that builds an event exactly as React expects it
 const SELECT_EVENTS = `
@@ -31,20 +32,9 @@ async function findEvent(id) {
   return result.rows[0];
 }
 
-// GET /events  (public)
-// Filters: ?category=Tech&q=web      Pagination: ?page=1&limit=10
+// GET /events  (public)  optional filters: ?category=Tech&q=web&page=1&limit=2
 router.get('/', async (req, res) => {
-  // 1. Cache-aside: look in the cache first
-  const cacheKey = req.originalUrl;
-  const cached = cacheGet(cacheKey);
-  if (cached) {
-    res.set('X-Cache', 'HIT');
-    if (cached.total !== null) res.set('X-Total-Count', String(cached.total));
-    return res.json(cached.rows);
-  }
-
-  // 2. Build the filters
-  const { category, q } = req.query;
+  const { category, q, page, limit } = req.query;
   const conditions = [];
   const values = [];
   if (category) {
@@ -57,35 +47,29 @@ router.get('/', async (req, res) => {
   }
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  // 3. Pagination (optional)
-  const page = Number(req.query.page);
-  const limit = Number(req.query.limit);
-  const paginate = Number.isInteger(page) && page >= 1 && Number.isInteger(limit) && limit >= 1;
+  const p = Math.max(1, Number(page) || 1);
+  const l = Math.max(1, Number(limit) || DEFAULT_LIMIT);
+  const offset = (p - 1) * l;
 
-  let total = null;
-  let pageClause = '';
-  const queryValues = [...values];
-  if (paginate) {
-    const countResult = await pool.query(
-      `SELECT COUNT(*)::int AS total FROM events e ${where}`,
-      values
-    );
-    total = countResult.rows[0].total;
-    const size = Math.min(limit, 100);
-    queryValues.push(size, (page - 1) * size);
-    pageClause = `LIMIT $${queryValues.length - 1} OFFSET $${queryValues.length}`;
+  const cacheKey = `events:${JSON.stringify({ category, q, page: p, limit: l })}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) {
+    res.set('X-Cache', 'HIT');
+    res.set('X-Total-Count', String(cached.total));
+    return res.json(cached.rows);
   }
 
-  // 4. Ask the database (ORDER BY keeps the pages stable)
+  const countResult = await pool.query(`SELECT COUNT(*)::int AS total FROM events e ${where}`, values);
+  const total = countResult.rows[0].total;
+
   const result = await pool.query(
-    `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id ${pageClause}`,
-    queryValues
+    `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+    [...values, l, offset]
   );
 
-  // 5. Save in the cache for 30 seconds and answer
-  cacheSet(cacheKey, { rows: result.rows, total });
   res.set('X-Cache', 'MISS');
-  if (total !== null) res.set('X-Total-Count', String(total));
+  res.set('X-Total-Count', String(total));
+  cacheSet(cacheKey, { rows: result.rows, total });
   res.json(result.rows);
 });
 
@@ -105,7 +89,6 @@ router.post('/', requireAuth, requireRole('admin'), validateEvent, async (req, r
      RETURNING id`,
     [title.trim(), club.trim(), category, date, Number(seats)]
   );
-  cacheClear();
   const created = await findEvent(inserted.rows[0].id);
   res.status(201).json(created);
 });
@@ -120,7 +103,6 @@ router.put('/:id', requireAuth, requireRole('admin'), parseId, validateEvent, as
     [title.trim(), club.trim(), category, date, Number(seats), req.eventId]
   );
   if (updated.rowCount === 0) return res.status(404).json({ error: 'Event not found' });
-  cacheClear();
   res.json(await findEvent(req.eventId));
 });
 
@@ -128,7 +110,6 @@ router.put('/:id', requireAuth, requireRole('admin'), parseId, validateEvent, as
 router.delete('/:id', requireAuth, requireRole('admin'), parseId, async (req, res) => {
   const result = await pool.query('DELETE FROM events WHERE id = $1', [req.eventId]);
   if (result.rowCount === 0) return res.status(404).json({ error: 'Event not found' });
-  cacheClear();
   res.json({ message: 'Event deleted' });
 });
 
@@ -150,7 +131,6 @@ router.post('/:id/rsvp', requireAuth, parseId, async (req, res) => {
     }
     throw err;
   }
-  cacheClear();
   res.json(await findEvent(req.eventId));
 });
 
@@ -163,9 +143,7 @@ router.delete('/:id/rsvp', requireAuth, parseId, async (req, res) => {
   if (result.rowCount === 0) {
     return res.status(404).json({ error: 'You have not registered for this event' });
   }
-  cacheClear();
   res.json(await findEvent(req.eventId));
 });
 
 export default router;
-
